@@ -831,8 +831,8 @@
         <button id="submit-button" type="submit">计算</button>
       </form>
       <div class="examples" aria-label="示例股票">
-        <button class="example-button" type="button" data-stock="600987">600987 航民股份</button>
-        <button class="example-button" type="button" data-stock="600919">600919 江苏银行</button>
+        <button class="example-button" type="button" data-stock="601899">601899 紫金矿业</button>
+        <button class="example-button" type="button" data-stock="600938">600938 中国海油</button>
         <button class="example-button" type="button" data-stock="600887">600887 伊利股份</button>
         <button class="example-button" type="button" data-stock="600900">600900 长江电力</button>
       </div>
@@ -1230,10 +1230,13 @@
           data: dates,
           axisLabel: {
             formatter: function(value) {
-              var d = new Date(value);
-              return d.getFullYear() + '/' + String(d.getMonth() + 1).padStart(2, '0');
+              // 月度数据点太密，X 轴只显示每年一个年份标签，避免月份文字重叠；
+              // 精确年月仍在 tooltip 中查看。
+              var parts = String(value).split('-');
+              return parts[1] === '01' ? parts[0] : '';
             },
-            interval: 2,
+            interval: 0,
+            hideOverlap: true,
             fontSize: 11,
             color: C_MUTED
           },
