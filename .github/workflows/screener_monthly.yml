@@ -3,6 +3,8 @@ name: Screener Data Refresh
 # 全 A 股息/财务刷新约 7.5 小时（实测 4.9s/只），单 job 上限 6h 跑不完，
 # 因此按代码分片并行：prepare（判覆盖率）→ shard ×8（并行刷新+导出）→ merge（合并+预拉+上传）。
 # 刷新幂等：刷过的行变「新鲜」，下一轮跳过；所以 6 小时一次的缺口续跑会自动收敛。
+# 容错（2026-12-15）：单个 runner 被取消只损失一片，merge 仍合并其余分片并告警，
+# 同时触发一次带 retry=true 的自愈续跑；二轮不再自触发，之后交由 6 小时缺口续跑。
 on:
   schedule:
     # 每月 1 日 02:30 UTC（北京 10:30）全量刷新（30 天过期数据）
@@ -23,10 +25,16 @@ on:
           - finance
           - dividend
         default: all
+      retry:
+        description: '内部自动续跑标记（防自触发循环），请勿手动开启'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
   issues: write
+  # gh workflow run 触发自愈续跑需要 actions: write
+  actions: write
 
 concurrency:
   group: screener-refresh
@@ -173,7 +181,7 @@ jobs:
   # 3) 合并分片结果 → 预拉可持续性 → 上传
   merge:
     needs: [prepare, shard]
-    if: always() && needs.prepare.outputs.need_refresh == '1' && needs.shard.result != 'cancelled'
+    if: always() && needs.prepare.outputs.need_refresh == '1' && needs.shard.result != 'skipped'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -205,6 +213,29 @@ jobs:
           path: shards
           merge-multiple: true
 
+      # 部分分片被取消/失败时，download-artifact 只会拿到成功分片的产物。
+      # 这里显式列出缺失编号，供告警与自愈续跑判据使用（不阻断合并）。
+      - name: Detect missing shards
+        id: missing
+        if: always()
+        run: |
+          present=""
+          for f in shards/shard-*.json; do
+            [ -e "$f" ] || continue
+            n="${f##*shard-}"; n="${n%.json}"
+            present="$present $n"
+          done
+          miss=""
+          for i in 1 2 3 4 5 6 7 8; do
+            echo "$present" | grep -qw "$i" || miss="$miss $i"
+          done
+          miss="${miss# }"
+          echo "已到分片:${present:- 无}，缺失:${miss:- 无}"
+          echo "missing=$miss" >> "$GITHUB_OUTPUT"
+          if [ -n "$miss" ]; then
+            echo "::warning::缺失分片 $miss（刷新幂等，自愈续跑/6小时缺口续跑会补齐）"
+          fi
+
       - name: Merge shard rows
         working-directory: dividend-calculator
         run: python scripts/merge_shard_rows.py ../shards/*.json
@@ -232,13 +263,15 @@ jobs:
 
       # 失败建 Issue 通知（有分片失败 / 合并失败 / 预拉失败都算）
       - name: Create issue on failure
-        if: always() && (failure() || needs.shard.result != 'success' || steps.refresh_sus.outcome == 'failure')
+        if: always() && (failure() || needs.shard.result != 'success' || steps.refresh_sus.outcome == 'failure' || steps.missing.outputs.missing != '')
         uses: actions/github-script@v8
         with:
           script: |
             const title = '⚠️ 选股器数据刷新失败';
             const runUrl = `${context.serverUrl}/${context.repo.full_name}/actions/runs/${context.runId}`;
-            const body = `## 选股器数据刷新失败\n\n- **运行**: [查看日志](${runUrl})\n- **时间**: ${new Date().toISOString()}\n\n股息/财务/可持续性数据可能过期。刷新是幂等的，重跑即可继续（已刷过的行会自动跳过）`;
+            const missing = ('${{ steps.missing.outputs.missing }}' || '').trim();
+            const missingLine = missing ? `\n- **缺失分片**: ${missing}（已触发一次自愈续跑，亦可等 6 小时缺口续跑）` : '';
+            const body = `## 选股器数据刷新失败\n\n- **运行**: [查看日志](${runUrl})\n- **时间**: ${new Date().toISOString()}${missingLine}\n\n股息/财务/可持续性数据可能过期。刷新是幂等的，重跑即可继续（已刷过的行会自动跳过）`;
             // 去重：已有同类未关闭 issue 时追加评论，不再新建
             const open = await github.paginate(github.rest.issues.listForRepo, {
               owner: context.repo.owner, repo: context.repo.repo,
@@ -257,3 +290,17 @@ jobs:
                 title, body, labels: ['bug', 'automation'],
               });
             }
+
+      # runner 被回收/网络取消属于 job 级故障，job 内重试救不回来；靠幂等收敛。
+      # 这里补一次自动续跑（同 concurrency 组排队，不掐当前 run），retry=true
+      # 使二轮不再自触发，避免循环；之后仍有缺口则交给 0 */6 续跑。
+      - name: Auto re-run for missing shards
+        if: always() && inputs.retry != true && steps.missing.outputs.missing != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "检测到分片缺失，触发一次自动续跑（幂等，已刷过的行会跳过）"
+          gh workflow run screener_monthly.yml \
+            --repo ${{ github.repository }} \
+            -f retry=true \
+            || echo "自动续跑触发失败，等待 0 */6 缺口续跑收敛"
